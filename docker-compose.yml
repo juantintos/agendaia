@@ -1,0 +1,43 @@
+services:
+  db:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
+      MYSQL_DATABASE: agendaia
+      MYSQL_USER: agendaia
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-agendaia}
+      TZ: UTC
+    ports:
+      - "3306:3306"
+    volumes:
+      - ./db:/docker-entrypoint-initdb.d:ro   # 001_schema.sql y 002_seed_demo.sql, solo en el primer arranque
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p${MYSQL_ROOT_PASSWORD:-root}"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  api:
+    build: ./src/AgendaIA.Api
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      ConnectionStrings__Default: "Server=db;Port=3306;Database=agendaia;User=agendaia;Password=${MYSQL_PASSWORD:-agendaia};SslMode=Disabled;AllowPublicKeyRetrieval=True;"
+      WhatsApp__Mode: ${WHATSAPP_MODE:-Log}
+      WhatsApp__AppSecret: ${WHATSAPP_APP_SECRET:-dev-secret}
+      WhatsApp__VerifyToken: ${WHATSAPP_VERIFY_TOKEN:-dev-verify}
+      WhatsApp__DefaultAccessToken: ${WHATSAPP_ACCESS_TOKEN:-}
+      Llm__Mode: ${LLM_MODE:-OpenAI}
+      Llm__ApiKey: ${LLM_API_KEY:-${ANTHROPIC_API_KEY:-}}
+      Llm__Model: ${LLM_MODEL:-openai/gpt-oss-120b}
+      Llm__BaseUrl: ${LLM_BASE_URL:-https://api.groq.com/openai/v1}
+      Llm__ReasoningEffort: ${LLM_REASONING_EFFORT:-}
+      Llm__TimeoutSeconds: ${LLM_TIMEOUT_SECONDS:-60}
+      Logging__LogLevel__AgendaIA.Agent.OpenAiCompatibleLlmClient: ${LLM_LOG_LEVEL:-Information}   # Debug = loguea el request completo
+
+volumes:
+  mysql-data:

@@ -1,0 +1,16 @@
+# Secretos: nunca subir (usa .env.example como plantilla)
+.env
+.env.*
+!.env.example
+
+# Compilación .NET
+bin/
+obj/
+*.user
+
+# Privado: plan de negocio y skills locales (no son parte del producto)
+founder/
+.claude/
+
+# Sistema
+.DS_Store
