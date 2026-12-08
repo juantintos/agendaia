@@ -1,0 +1,32 @@
+{
+  // Cmd+Shift+P → "Tasks: Run Task" → elige una.
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "AgendaIA: ver logs de la API",
+      "type": "shell",
+      "command": "docker compose logs -f --tail 50 --no-log-prefix api",
+      "isBackground": true,
+      "problemMatcher": [],
+      "presentation": { "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "AgendaIA: levantar (compila y arranca)",
+      "type": "shell",
+      "command": "docker compose up -d --build && open http://localhost:8080/dev/chat",
+      "problemMatcher": []
+    },
+    {
+      "label": "AgendaIA: detener",
+      "type": "shell",
+      "command": "docker compose down",
+      "problemMatcher": []
+    },
+    {
+      "label": "AgendaIA: reiniciar base de datos (borra todo y recarga el seed)",
+      "type": "shell",
+      "command": "docker compose down -v && docker compose up -d",
+      "problemMatcher": []
+    }
+  ]
+}
