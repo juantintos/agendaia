@@ -1,6 +1,34 @@
-# AgendaIA – Recepcionista virtual multi-tenant por WhatsApp
+# AgendaAhora: recepcionista virtual por WhatsApp para negocios con citas
 
-**Stack:** .NET 10 LTS (ASP.NET Core) · EF Core 10 + MySql.EntityFrameworkCore, el conector oficial de Oracle (MySQL 8) · WhatsApp Cloud API · LLM con tool calling (Anthropic Messages API, detrás de `ILlmClient`).
+AgendaAhora contesta el WhatsApp de negocios que trabajan con citas (barberías, estéticas, consultorios, spas…), a cualquier hora:
+
+- Le dice al cliente qué horarios están libres de verdad, por servicio y por especialista.
+- Agenda, reagenda y cancela citas, cada una con su folio.
+- Le recuerda la cita al cliente 2 horas antes.
+- Si el cliente pide hablar con una persona, pausa la conversación y le avisa al dueño.
+- **El dueño también agenda desde WhatsApp:** si alguien llama o llega al local, le escribe al asistente "agéndale a Pedro hoy a las 5 con Carlos", confirma con un "sí" y el lugar queda apartado.
+
+<p align="center">
+  <img src="docs/img/chat-cliente.jpg" width="380" alt="Un cliente elige horario y recibe su cita confirmada con folio">
+  &nbsp;
+  <img src="docs/img/chat-dueno.jpg" width="380" alt="El dueño agenda a un cliente que llamó, confirma con un sí y recibe la línea ✅ con folio">
+</p>
+<p align="center"><sub>Izquierda: un cliente agenda solo. Derecha: el dueño agenda a alguien que llamó o llegó al local. (Cuadros del video promocional.)</sub></p>
+
+> Estado: funciona de punta a punta en local, con un chat de prueba que simula WhatsApp. Falta conectarlo a un número real de Meta y desplegarlo con HTTPS. El código y el nombre interno del proyecto son *AgendaIA*.
+
+## Por qué se puede confiar en lo que dice
+
+Conectar un LLM es la parte fácil. Lo difícil es que no afirme cosas que no pasaron. Por eso las reglas importantes viven en el código, no en el prompt:
+
+- **Nada cambia la agenda sin un "sí".** En el modo dueño, crear, mover, cancelar o bloquear solo se ejecuta si el último mensaje del dueño es una confirmación. Si no, la herramienta se niega, diga lo que diga el modelo.
+- **Las confirmaciones las escribe el sistema.** La línea ✅ con el folio sale de lo que de verdad se guardó en la base de datos; el modelo no puede escribirla.
+- **Un filtro revisa cada respuesta antes de enviarla** (`ReplyGuard`): bloquea acciones que no ocurrieron, folios ajenos o inventados y texto interno.
+- **Dos clientes nunca reservan el mismo horario:** cada reserva bloquea al especialista en una transacción y revalida el hueco antes de guardar.
+- **Cada negocio solo ve sus datos:** el modelo nunca recibe ni elige el negocio ni el teléfono; salen del webhook.
+- **Si el proveedor del LLM falla o llega a su límite,** la misma llamada se repite en un modelo de respaldo.
+
+**Stack:** .NET 10 LTS (ASP.NET Core) · EF Core 10 + MySql.EntityFrameworkCore (MySQL 8) · Docker Compose · WhatsApp Cloud API · LLM con tool calling detrás de `ILlmClient`: por defecto Groq (`openai/gpt-oss-120b`, API compatible con OpenAI), con Claude (Anthropic Messages API) como opción y Cerebras como respaldo.
 
 ## Estructura
 
@@ -8,29 +36,37 @@
 agendaia/
 ├── db/
 │   ├── 001_schema.sql            # Tablas, índices, FKs compuestas por TenantId
-│   └── 002_seed_demo.sql         # Barbería de ejemplo con 2 barberos
+│   ├── 002_seed_demo.sql         # Barbería de ejemplo con 2 barberos
+│   └── migraciones/              # Cambios para bases ya creadas
+├── scripts/simular_mensaje.sh    # Manda un mensaje firmado como lo haría Meta
 └── src/AgendaIA.Api/
     ├── Program.cs                # DI, endpoints, workers
     ├── Options.cs                # WhatsApp / Llm / Agent
     ├── Domain/Entities.cs        # Entidades y enums
     ├── Data/                     # AgendaDbContext, ConversationStore
     ├── Services/
-    │   ├── AvailabilityService   # Cálculo de slots + validación de traslapes
-    │   ├── BookingService        # Crear / reagendar / cancelar (transacción + lock)
-    │   ├── TimeZones.cs          # UTC <-> hora local del tenant, etiquetas en español
-    │   └── AdminNotifier.cs      # Alerta de handoff (stub: loguea)
+    │   ├── AvailabilityService   # Huecos libres + validación de traslapes
+    │   ├── BookingService        # Crear / reagendar / cancelar / bloquear (transacción + lock)
+    │   ├── OwnerChannel          # Comandos y mensajes del dueño
+    │   ├── HorarioNegocio        # Horario de apertura por día
+    │   ├── DailySummary          # Resumen diario para el dueño
+    │   ├── TimeZones             # UTC <-> hora local del negocio, etiquetas en español
+    │   └── AdminNotifier         # Aviso al dueño cuando se transfiere una conversación
     ├── Agent/
-    │   ├── PromptBuilder         # System prompt dinámico por tenant
-    │   ├── ToolDefinitions       # Esquemas de las 6 tools
-    │   ├── ToolExecutor          # Ejecuta tools (TenantId/teléfono vienen del contexto)
-    │   ├── AgentOrchestrator     # Ciclo de tool calling + envío + persistencia
-    │   └── ILlmClient / AnthropicLlmClient
-    ├── Whatsapp/
-    │   ├── WhatsAppWebhook       # Firma HMAC, idempotencia, bot pausado
-    │   └── WhatsAppSender        # Texto y plantillas (HSM)
+    │   ├── PromptBuilder         # Prompt del cliente y prompt del dueño, por negocio
+    │   ├── ToolDefinitions       # 6 herramientas para clientes, 7 para el dueño
+    │   ├── ToolExecutor          # Ejecuta las herramientas (negocio y teléfono vienen del contexto)
+    │   ├── AgentOrchestrator     # Ciclo de tool calling, confirmaciones ✅, envío y persistencia
+    │   ├── ReplyGuard            # Revisa cada respuesta antes de enviarla
+    │   ├── ILlmClient            # OpenAiCompatible / Anthropic / Fallback (respaldo)
+    │   └── LlmRetryHandler       # Reintentos con Retry-After
+    ├── Whatsapp/                 # Webhook (firma HMAC, idempotencia) y envío (texto y plantillas)
+    ├── Dev/                      # Chat de prueba en /dev/chat (solo con WHATSAPP_MODE=Log)
     └── Workers/
         ├── ConversationProcessorWorker   # Debounce multi-instancia (BD)
-        └── ReminderWorker                # Recordatorio 2h antes cada 15 min (24h opcional)
+        ├── ReminderWorker                # Recordatorio 2 h antes (24 h opcional)
+        ├── PauseExpiryWorker             # Reactiva conversaciones pausadas
+        └── DailySummaryWorker            # Resumen diario al dueño
 ```
 
 ## Puesta en marcha (Docker)
@@ -50,7 +86,7 @@ docker compose logs -f api    # con WHATSAPP_MODE=Log las respuestas salen aquí
 - Para hablar con WhatsApp real: `WHATSAPP_MODE=Cloud` y los valores de Meta en `.env`.
 
 Webhook de Meta: `GET/POST https://<tu-host>/webhooks/whatsapp` (usa ngrok o similar en local).
-Plantillas a aprobar en Meta: `recordatorio_cita_2h` (y `recordatorio_cita_24h` solo si activas `WhatsApp__EnviarRecordatorio24h=true`), con 4 variables
+Plantillas a aprobar en Meta: `recordatorio_cita_2h` (y `recordatorio_cita_24h` solo si activas `WhatsApp__EnviarRecordatorio24h=true`), con 4 variables (`{{1}}` nombre, `{{2}}` servicio, `{{3}}` fecha y hora, `{{4}}` negocio) y botones de respuesta rápida *Confirmar* / *Reagendar*.
 
 **Aviso al dueño** (`aviso_transferencia_dueno`, categoría *Utility*, idioma es_MX). Cuando el bot pasa una conversación a una persona, la pausa y le manda esto al WhatsApp del dueño (`Tenants.TelefonoDueno`, solo dígitos con lada). Si el negocio no tiene ese teléfono o el envío falla, la transferencia sigue y el error queda en el log. Texto sugerido para Meta:
 
@@ -108,7 +144,6 @@ Ejemplo de variables: `Barbería El Patrón` · `lunes 7 de diciembre` · `1 cit
 Las respuestas y los reenvíos son texto libre: WhatsApp solo los entrega si el dueño escribió al negocio en las últimas 24 h. Si no, se omiten y queda una advertencia en el log. El número del dueño ya no puede usarse como cliente de prueba.
 
 Bases creadas antes del 2026-12-01: corre una vez los dos scripts de `db/migraciones/` (`2026-12-01_telefono_dueno.sql` y `2026-12-01_pausa_general.sql`).
-(`{{1}}` nombre, `{{2}}` servicio, `{{3}}` fecha y hora, `{{4}}` negocio) y botones de respuesta rápida *Confirmar* / *Reagendar*.
 
 ## Decisiones de diseño
 
@@ -125,20 +160,20 @@ Bases creadas antes del 2026-12-01: corre una vez los dos scripts de `db/migraci
 - **Reintentos del LLM:** 429/503/529 se reintentan respetando `Retry-After` (máx. 30 s); si el turno falla, el worker reintenta a los 15 s, 30 s… y al tercer fallo pasa a humano.
 - **Mensajes no textuales:** audios, imágenes, etc. entran como un texto marcador y el LLM responde que por ahora solo lee texto.
 
-## Cambios respecto al documento original (revisa si estás de acuerdo)
+## Cambios respecto al diseño original
 
 1. `Citas.FechaHoraFinBloqueoUTC` y `Citas.Folio` (columnas nuevas).
 2. Tabla `BloqueosEspecialista`: el documento menciona "bloqueos" por especialista pero no la definía.
 3. `Tenants` añade `NombreAgente`, `Direccion`, `LinkMaps`, `MetodosPago`, `PasoSlotMinutos`, `MinAnticipoMinutos`, `MaxDiasAgenda` y `WhatsappAccessToken`.
 4. `Conversaciones` añade `ProcesandoDesdeUTC`, `IntentosProceso` y `MotivoPausa`; `Mensajes` añade `WaMessageId` y `Procesado`.
-5. El estado `PendienteRecordatorio` está en el esquema, pero **no lo uso**: su significado era ambiguo y el worker solo busca `Confirmada`. Dime qué querías que representara.
+5. El estado `PendienteRecordatorio` está en el esquema, pero **no lo uso**: su significado era ambiguo y el worker solo busca `Confirmada`.
 
 ## Pendiente / limitaciones conocidas
 
 - **Probado con Groq (gpt-oss-120b):** reservas, choque de horarios, reagendar, cancelar, aislamiento entre clientes, handoff y preguntas fuera de tema. Falta probar con Claude (API key) y el caché de prompt de Anthropic.
-- El plan gratuito de Groq limita a ~8,000 tokens/min (≈4 llamadas al LLM por minuto): con tráfico real hace falta un plan de pago.
+- El plan gratuito de Groq limita a ~8,000 tokens/min y ~200,000 tokens/día (unas pocas decenas de conversaciones): con tráfico real hace falta un plan de pago, o al menos el respaldo configurado.
 - Sincronización con Google Calendar (`GoogleCalendarId` existe, pero no hay integración).
-- Panel de administración, endpoint para **reanudar el bot** tras un handoff y envío de mensajes humanos desde el panel. Al pausar desde el panel, marca como procesados los mensajes pendientes.
+- Panel de administración web. Hoy el dueño maneja todo desde WhatsApp (comandos y modo dueño) y reanuda conversaciones con `SIGUE`.
 - Las políticas de cancelación (p. ej. "3 horas antes") solo se le dan al LLM como texto; el servidor no las impone.
 - El historial que ve el LLM solo incluye el texto visible, no los resultados de tools de turnos anteriores.
 - Cifrado en reposo de `WhatsappAccessToken`, rate limiting por teléfono y pruebas automatizadas.
