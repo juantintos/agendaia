@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using AgendaIA.Data;
 using AgendaIA.Dev;
 using AgendaIA.Domain;
+using AgendaIA.Services;
 using AgendaIA.Whatsapp;
 using AgendaIA.Workers;
 using Microsoft.EntityFrameworkCore;
@@ -11,12 +12,24 @@ using Microsoft.Extensions.Options;
 namespace AgendaIA.Agent;
 
 /// <summary>Procesa una conversación: arma contexto, corre el ciclo de tool calling y responde por WhatsApp.</summary>
-public class AgentOrchestrator(
+public partial class AgentOrchestrator(
     AgendaDbContext db, ILlmClient llm, ToolExecutor tools, PromptBuilder prompts,
     IWhatsAppSender wa, IOptions<AgentOptions> opt, TimeProvider clock, ILogger<AgentOrchestrator> log,
     DevTrace? trace = null)
 {
     private const string FallbackHandoff = "Para ayudarte mejor, voy a pasar tu conversación con una persona del equipo. Te contactarán en cuanto sea posible.";
+    private const string FallbackDueno = "No pude completar eso. Intenta decirlo de otra forma, o escribe *CITAS* para ver tu agenda.";
+
+    /// <summary>
+    /// "sí", "va", "dale", "confirmo"… sin números ni "no / mejor / espera / cambia / otra": si el dueño corrige algo
+    /// (otra hora, otro celular), el modelo debe volver a resumir y preguntar. Es lo que habilita las herramientas del
+    /// dueño que cambian la agenda.
+    /// </summary>
+    [System.Text.RegularExpressions.GeneratedRegex(@"^(?!.*\b(no|mejor|espera|cambia|otra|otro)\b)\s*(s[ií]+|sip|va|vale|dale|ok|okay|okey|sale|[oó]rale|[aá]ndale|claro|correcto|confirmo|confirmado|confirma|adelante|hazlo|h[aá]gale|de acuerdo|perfecto|listo|simón|simon|exacto|as[ií] es|yes)\b[^0-9]{0,40}$",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase)]
+    private static partial System.Text.RegularExpressions.Regex Confirmacion();
+
+    internal static bool EsConfirmacion(string? texto) => texto is not null && Confirmacion().IsMatch(ReplyGuard.Espacios().Replace(texto, " "));
 
     public async Task ProcessAsync(long conversacionId, CancellationToken ct)
     {
@@ -43,20 +56,27 @@ public class AgentOrchestrator(
         history.Reverse();
 
         var messages = BuildMessages(history);
-        var system = await prompts.BuildAsync(tenant, ct);
-        var ctx = new ToolContext(tenant, conv);
+        // El dueño escribe desde su WhatsApp al número del negocio: mismo ciclo, otro prompt y otras herramientas.
+        var esDueno = OwnerChannel.EsDueno(tenant, conv.ClienteTelefono);
+        var system = esDueno ? await prompts.BuildOwnerAsync(tenant, ct) : await prompts.BuildAsync(tenant, ct);
+        var toolDefs = esDueno ? ToolDefinitions.Dueno : ToolDefinitions.All;
+        var ultimo = pending.OrderBy(m => m.Id).Last().Contenido;
+        var ctx = new ToolContext(tenant, conv, esDueno, esDueno && EsConfirmacion(ultimo));
         var reply = "";
         var turno = new List<ToolCallRecord>();
         var correcciones = 0;
         IReadOnlySet<string>? folios = null;
-        IReadOnlySet<string> FoliosDelCliente() => folios ??= (
-            from c in db.Citas join cl in db.Clientes on c.ClienteId equals cl.Id
-            where c.TenantId == tenant.Id && cl.TenantId == tenant.Id && cl.Telefono == conv.ClienteTelefono
-            select c.Folio).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        IReadOnlySet<string> FoliosDelCliente() => folios ??= esDueno
+            // El dueño puede hablar de cualquier cita del negocio (últimos 60 días y futuras).
+            ? db.Citas.Where(c => c.TenantId == tenant.Id && c.FechaHoraInicioUTC > clock.GetUtcNow().UtcDateTime.AddDays(-60))
+                .Select(c => c.Folio).ToHashSet(StringComparer.OrdinalIgnoreCase)
+            : (from c in db.Citas join cl in db.Clientes on c.ClienteId equals cl.Id
+               where c.TenantId == tenant.Id && cl.TenantId == tenant.Id && cl.Telefono == conv.ClienteTelefono
+               select c.Folio).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         for (var iter = 0; iter < opt.Value.MaxToolIterations; iter++)
         {
-            var resp = await llm.CompleteAsync(system, messages, ToolDefinitions.All, ct);
+            var resp = await llm.CompleteAsync(system, messages, toolDefs, ct);
             var blocks = resp.Content.OfType<JsonObject>().ToList();
             var toolUses = blocks.Where(b => (string?)b["type"] == "tool_use").ToList();
 
@@ -66,7 +86,7 @@ public class AgentOrchestrator(
                     .Select(b => (string?)b["text"]).Where(t => !string.IsNullOrWhiteSpace(t)));
 
                 // Guardia: la respuesta no se envía si afirma algo que no ocurrió o filtra texto interno.
-                var problema = string.IsNullOrWhiteSpace(candidata) ? null : ReplyGuard.Check(candidata, turno, FoliosDelCliente);
+                var problema = string.IsNullOrWhiteSpace(candidata) ? null : ReplyGuard.Check(candidata, turno, FoliosDelCliente, esDueno);
                 if (problema is null) { reply = WhatsAppFormat.FromMarkdown(candidata); break; }
 
                 log.LogWarning("Guardia rechazó respuesta (conv={Conv}, corrección {N}): {Problema}. Texto: {Texto}", conv.Id, correcciones + 1, problema, candidata);
@@ -77,7 +97,7 @@ public class AgentOrchestrator(
                 messages.Add(new LlmMessage("user", JsonValue.Create(
                     $"[Mensaje del sistema, no del cliente] Tu respuesta anterior NO se envió porque {problema}. " +
                     "Si querías realizar una acción, llama primero a la herramienta correspondiente; si no, reescribe la respuesta sin afirmarla. " +
-                    "Responde solo con el mensaje final para el cliente.")!));
+                    $"Responde solo con el mensaje final para el {(esDueno ? "dueño" : "cliente")}.")!));
                 continue;
             }
 
@@ -98,10 +118,16 @@ public class AgentOrchestrator(
         {
             // El modelo no cerró en N iteraciones: mejor un humano que un bucle.
             log.LogWarning("Sin respuesta final tras {N} iteraciones. conv={Conv}", opt.Value.MaxToolIterations, conv.Id);
-            if (conv.EstadoBot == EstadoBot.Activo)
-                await tools.TransferirAsync(ctx, "sin_respuesta_del_agente", "El agente no pudo completar la solicitud.", ct);
-            reply = FallbackHandoff;
+            if (esDueno) reply = FallbackDueno;   // al dueño no se le "transfiere": se le dice que no se pudo
+            else
+            {
+                if (conv.EstadoBot == EstadoBot.Activo)
+                    await tools.TransferirAsync(ctx, "sin_respuesta_del_agente", "El agente no pudo completar la solicitud.", ct);
+                reply = FallbackHandoff;
+            }
         }
+
+        if (esDueno) reply = ConRecibos(reply, turno);
 
         // Enviar primero y persistir después: ante un fallo es preferible un duplicado a un cliente sin respuesta.
         await wa.SendTextAsync(tenant, conv.ClienteTelefono, reply, ct);
@@ -130,10 +156,16 @@ public class AgentOrchestrator(
 
         if (conv.IntentosProceso < 3) return;
         var tenant = await db.Tenants.FirstAsync(t => t.Id == conv.TenantId, ct);
-        await tools.TransferirAsync(new ToolContext(tenant, conv), "error_tecnico", $"El agente falló 3 veces: {ex.Message}", ct);
+        var esDueno = OwnerChannel.EsDueno(tenant, conv.ClienteTelefono);
+        if (!esDueno)
+            await tools.TransferirAsync(new ToolContext(tenant, conv), "error_tecnico", $"El agente falló 3 veces: {ex.Message}", ct);
+        else
+            await ReleaseAsync(conv.Id, ct);   // la conversación del dueño nunca se pausa: queda libre para su próximo mensaje
         var maxId = await db.Mensajes.Where(m => m.ConversacionId == conv.Id).MaxAsync(m => m.Id, ct);
         await MarkProcessedAsync(tenant.Id, conv.Id, maxId, ct);
-        const string aviso = "Tuve un problema técnico. Una persona del equipo te contactará para ayudarte.";
+        var aviso = esDueno
+            ? "Tuve un problema técnico y no pude hacer lo que pediste. Intenta de nuevo en unos minutos; los comandos (*CITAS*, *PAUSA*, *SIGUE*) siguen funcionando."
+            : "Tuve un problema técnico. Una persona del equipo te contactará para ayudarte.";
         try
         {
             await wa.SendTextAsync(tenant, conv.ClienteTelefono, aviso, ct);
@@ -146,6 +178,41 @@ public class AgentOrchestrator(
             await db.SaveChangesAsync(ct);
         }
         catch (Exception sendEx) { log.LogError(sendEx, "No se pudo avisar al cliente del fallo"); }
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"¿[^¿?]*confirm[^¿?]*\?", System.Text.RegularExpressions.RegexOptions.IgnoreCase)]
+    private static partial System.Text.RegularExpressions.Regex PreguntaConfirmacion();
+
+    /// <summary>
+    /// Modo dueño: lo que cambió la agenda lo cuenta el código, no el modelo. Cada acción que de verdad se ejecutó
+    /// en el turno va como una línea ✅ al inicio (el modelo no puede escribir ✅). Si no se ejecutó nada y el texto
+    /// pide confirmación, se corta ahí: lo que el modelo escriba después de su pregunta no ha pasado todavía.
+    /// </summary>
+    internal static string ConRecibos(string reply, IReadOnlyList<ToolCallRecord> turno)
+    {
+        reply = reply.Replace("✅", "").Trim();
+        var recibos = turno.Where(t => ToolDefinitions.MutacionesDueno.Contains(t.Name) && t.Ok)
+            .Select(t => Recibo(t.Name, t.Parse()!)).Distinct().ToList();
+        if (recibos.Count == 0)
+        {
+            var m = PreguntaConfirmacion().Match(reply);
+            return m.Success ? reply[..(m.Index + m.Length)].Trim() : reply;
+        }
+        return string.Join("\n", recibos) + (reply.Length > 0 ? "\n\n" + reply : "");
+    }
+
+    private static string Recibo(string tool, JsonNode o)
+    {
+        string V(string k) => (string?)o[k] ?? "";
+        return tool switch
+        {
+            "crear_cita" => $"✅ Agendada: {V("cliente")} · {V("servicio")} · {V("fecha_hora")} · con {V("especialista")} · folio {V("folio")}",
+            "mover_cita" => $"✅ Movida: folio {V("folio")} → {V("fecha_hora")} · con {V("especialista")}",
+            "cancelar_cita" => $"✅ Cancelada: {V("cliente")} · {V("fecha_hora")} · folio {V("folio")}",
+            "bloquear_horario" => $"✅ Bloqueado: {V("especialista")} · de {V("desde")} a {V("hasta")}",
+            "quitar_bloqueo" => $"✅ Bloqueo quitado: {V("especialista")} · de {V("desde")} a {V("hasta")}",
+            _ => $"✅ {tool}",
+        };
     }
 
     private Task MarkProcessedAsync(long tenantId, long convId, long upToId, CancellationToken ct) =>

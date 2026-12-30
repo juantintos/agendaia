@@ -15,7 +15,10 @@ namespace AgendaIA.Services;
 ///   SIGUE 3312345678 → vuelve a atender a ese cliente.
 ///   CITAS            → citas de hoy y mañana (no canceladas), por hora.
 ///   RESUMEN          → el resumen diario (citas de hoy y lo que hizo el asistente ayer), a pedido.
-///   ESTADO / AYUDA   → cómo está el asistente y qué comandos hay.
+///   ESTADO           → cómo está el asistente y la lista de comandos.  AYUDA → solo la lista.
+/// Un comando es el mensaje completo: la palabra sola, o con un número detrás. Todo lo demás ("¿qué tengo libre
+/// mañana?", "agéndale a Pedro a las 4", "sí") lo contesta el asistente en modo dueño (AgentOrchestrator), que
+/// consulta la agenda y agenda, mueve, cancela o bloquea con su confirmación.
 /// Mientras un cliente está en pausa (general o suya), sus mensajes se reenvían al dueño como texto libre.
 /// El texto libre solo llega si el dueño escribió en las últimas 24 h (regla de WhatsApp); si no, se omite y se registra.
 /// </summary>
@@ -39,21 +42,26 @@ public class OwnerChannel(AgendaDbContext db, IWhatsAppSender wa, DailySummary r
 
     private static string TelDueno(Tenant t) => new(t.TelefonoDueno!.Where(char.IsAsciiDigit).ToArray());
 
-    /// <summary>Mensaje entrante del dueño: se guarda (deduplicado por WaMessageId) y se ejecuta como comando.</summary>
+    /// <summary>
+    /// Mensaje entrante del dueño: se guarda (deduplicado por WaMessageId). Si es un comando se ejecuta aquí;
+    /// si no, queda sin procesar y el ConversationProcessorWorker lo pasa al asistente en modo dueño.
+    /// </summary>
     public async Task HandleIncomingAsync(Tenant t, string waMessageId, string texto, CancellationToken ct)
     {
         var now = clock.GetUtcNow().UtcDateTime;
+        var (cmd, numero) = Parse(texto);
         var conv = await ConversationStore.GetOrCreateAsync(db, t.Id, TelDueno(t), now, ct);
         var msg = new Mensaje
         {
             TenantId = t.Id, ConversacionId = conv.Id, Direccion = DireccionMensaje.Entrante,
-            Contenido = texto, WaMessageId = waMessageId, CreadoUTC = now, Procesado = true,   // nunca pasa por el LLM
+            Contenido = texto, WaMessageId = waMessageId, CreadoUTC = now,
+            Procesado = cmd != Libre,   // los comandos nunca pasan por el LLM
         };
         db.Mensajes.Add(msg);
         try { await db.SaveChangesAsync(ct); }
         catch (DbUpdateException) { db.Entry(msg).State = EntityState.Detached; return; }   // reintento de Meta: ya se atendió
+        if (cmd == Libre) return;
 
-        var (cmd, numero) = Parse(texto);
         var reply = cmd switch
         {
             "PAUSA" => numero is null ? await PausarTodoAsync(t, now, ct) : await PausarClienteAsync(t, numero, ct),
@@ -61,7 +69,7 @@ public class OwnerChannel(AgendaDbContext db, IWhatsAppSender wa, DailySummary r
             "ESTADO" => await EstadoAsync(t, ct),
             "CITAS" => await CitasAsync(t, ct),
             "RESUMEN" => (await resumen.BuildAsync(t, ct)).Texto,
-            _ => Ayuda(),
+            _ => Ayuda(),   // AYUDA
         };
         await SendAsync(t, reply, ct);
     }
@@ -158,6 +166,12 @@ public class OwnerChannel(AgendaDbContext db, IWhatsAppSender wa, DailySummary r
     }
 
     private static string Ayuda() =>
+        "Escríbeme normal para manejar tu agenda, por ejemplo:\n" +
+        "• ¿Qué tengo libre mañana en la tarde?\n" +
+        "• Agéndale a Pedro un corte a las 4 con Luis, su cel 3312345678\n" +
+        "• Cancela la cita de Ana del viernes\n" +
+        "• Bloquea a Beto hoy de 2 a 4\n" +
+        "Antes de cambiar algo te pregunto si lo confirmas. Lo que lleva ✅ es lo que quedó hecho.\n\n" +
         "Comandos:\n" +
         "*PAUSA*: el asistente deja de contestar a todos.\n" +
         "*PAUSA 3312345678*: deja de contestarle a ese cliente.\n" +
@@ -165,7 +179,8 @@ public class OwnerChannel(AgendaDbContext db, IWhatsAppSender wa, DailySummary r
         "*SIGUE 3312345678*: vuelve a atender a ese cliente.\n" +
         "*CITAS*: tus citas de hoy y mañana.\n" +
         "*RESUMEN*: tus citas de hoy y lo que hizo el asistente ayer.\n" +
-        "*ESTADO*: cómo está el asistente.";
+        "*ESTADO*: cómo está el asistente.\n" +
+        "*AYUDA*: este mensaje.";
 
     private async Task<string> CitasAsync(Tenant t, CancellationToken ct)
     {
@@ -200,7 +215,7 @@ public class OwnerChannel(AgendaDbContext db, IWhatsAppSender wa, DailySummary r
     {
         if (telefonos.Count == 0 || Ultimos10(t.TelefonoDueno).Length != 10) return;
         var nombres = await db.Clientes.AsNoTracking().Where(c => c.TenantId == t.Id && telefonos.Contains(c.Telefono))
-            .ToDictionaryAsync(c => c.Telefono, c => c.NombreCompleto, ct);
+            .ToDictionaryAsync(c => c.Telefono!, c => c.NombreCompleto, ct);
         var lista = string.Join("\n", telefonos.Select(tel =>
             $"• {(nombres.GetValueOrDefault(tel) is { } n ? n + " · " : "")}{Ultimos10(tel)}"));
         var cuantas = telefonos.Count == 1 ? "Esta conversación llevaba" : "Estas conversaciones llevaban";
@@ -236,10 +251,17 @@ public class OwnerChannel(AgendaDbContext db, IWhatsAppSender wa, DailySummary r
 
     // ---------- helpers ----------
 
+    /// <summary>Lo que no es un comando: lo contesta el asistente en modo dueño.</summary>
+    internal const string Libre = "LIBRE";
+
     internal static (string Cmd, string? Numero) Parse(string texto)
     {
-        var norm = SinAcentos(texto).ToUpperInvariant().Trim();
+        var norm = SinAcentos(texto).ToUpperInvariant().Trim().TrimEnd('.', '!', '?', ' ');
         var palabra = new string(norm.TakeWhile(char.IsLetter).ToArray());
+        // Comando = la palabra sola o seguida solo de un número. "Agenda a Pedro mañana" no es el comando AGENDA.
+        var resto = norm[palabra.Length..];
+        if (palabra.Length == 0 || resto.Any(ch => !(char.IsAsciiDigit(ch) || ch is ' ' or '+' or '-' or '(' or ')')))
+            return (Libre, null);
         var cmd = palabra switch
         {
             "PAUSA" or "PAUSAR" or "PAUSE" or "ALTO" => "PAUSA",
@@ -247,9 +269,12 @@ public class OwnerChannel(AgendaDbContext db, IWhatsAppSender wa, DailySummary r
             "ESTADO" or "STATUS" => "ESTADO",
             "CITAS" or "CITA" or "AGENDA" => "CITAS",
             "RESUMEN" or "REPORTE" => "RESUMEN",
-            _ => "AYUDA",
+            "AYUDA" or "COMANDOS" or "MENU" or "HELP" => "AYUDA",
+            _ => Libre,
         };
-        var digitos = Ultimos10(norm[palabra.Length..]);
+        var digitos = Ultimos10(resto);
+        if (cmd == Libre || (digitos.Length > 0 && digitos.Length != 10))
+            return (Libre, null);   // "Sigue 5" o "Citas 3" no son comandos claros: que lo interprete el asistente
         return (cmd, digitos.Length == 10 ? digitos : null);
     }
 
@@ -278,8 +303,8 @@ public class OwnerChannel(AgendaDbContext db, IWhatsAppSender wa, DailySummary r
             .Where(c => c.TenantId == t.Id && c.EstadoBot == EstadoBot.PausadoPorHumano && c.ClienteTelefono != dueno)
             .OrderByDescending(c => c.Id).Take(MaxLista).ToListAsync(ct);
         var tels = convs.Select(c => c.ClienteTelefono).ToList();
-        var nombres = await db.Clientes.AsNoTracking().Where(c => c.TenantId == t.Id && tels.Contains(c.Telefono))
-            .ToDictionaryAsync(c => c.Telefono, c => c.NombreCompleto, ct);
+        var nombres = await db.Clientes.AsNoTracking().Where(c => c.TenantId == t.Id && tels.Contains(c.Telefono!))
+            .ToDictionaryAsync(c => c.Telefono!, c => c.NombreCompleto, ct);
         return convs.Select(c => new Pausada(c, nombres.GetValueOrDefault(c.ClienteTelefono))).ToList();
     }
 

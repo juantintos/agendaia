@@ -27,13 +27,33 @@ builder.Services.AddScoped<PromptBuilder>();
 builder.Services.AddScoped<ToolExecutor>();
 builder.Services.AddScoped<AgentOrchestrator>();
 
-builder.Services.AddTransient<LlmRetryHandler>();
-var llmTimeout = TimeSpan.FromSeconds(builder.Configuration.GetValue("Llm:TimeoutSeconds", 60));
-switch (builder.Configuration["Llm:Mode"]?.ToLowerInvariant())
+// LLM: principal (Anthropic u OpenAI-compatible) y, si Llm:Respaldo:ApiKey está puesto, un respaldo OpenAI-compatible.
+var llmCfg = builder.Configuration.GetSection("Llm").Get<LlmOptions>() ?? new LlmOptions();
+var llmTimeout = TimeSpan.FromSeconds(llmCfg.TimeoutSeconds);
+var hayRespaldo = llmCfg.Respaldo.Activo;
+builder.Services.AddHttpClient("llm", c => c.Timeout = llmTimeout).AddHttpMessageHandler(sp =>
+    new LlmRetryHandler(sp.GetRequiredService<ILogger<LlmRetryHandler>>(), hayRespaldo ? TimeSpan.Zero : TimeSpan.FromSeconds(30)));
+if (hayRespaldo)
+    builder.Services.AddHttpClient("llm-respaldo", c => c.Timeout = llmTimeout).AddHttpMessageHandler(sp =>
+        new LlmRetryHandler(sp.GetRequiredService<ILogger<LlmRetryHandler>>(), TimeSpan.FromSeconds(30)));
+builder.Services.AddScoped<ILlmClient>(sp =>
 {
-    case "openai": builder.Services.AddHttpClient<ILlmClient, OpenAiCompatibleLlmClient>(c => c.Timeout = llmTimeout).AddHttpMessageHandler<LlmRetryHandler>(); break;
-    default: builder.Services.AddHttpClient<ILlmClient, AnthropicLlmClient>(c => c.Timeout = llmTimeout).AddHttpMessageHandler<LlmRetryHandler>(); break;
-}
+    var http = sp.GetRequiredService<IHttpClientFactory>();
+    var o = sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<LlmOptions>>();
+    ILlmClient principal = string.Equals(o.Value.Mode, "OpenAI", StringComparison.OrdinalIgnoreCase)
+        ? new OpenAiCompatibleLlmClient(http.CreateClient("llm"),
+            new LlmEndpoint("principal", o.Value.BaseUrl, o.Value.ApiKey, o.Value.Model, o.Value.ReasoningEffort, o.Value.MaxTokens),
+            sp.GetRequiredService<ILogger<OpenAiCompatibleLlmClient>>())
+        : new AnthropicLlmClient(http.CreateClient("llm"), o, sp.GetRequiredService<ILogger<AnthropicLlmClient>>());
+    if (!hayRespaldo) return principal;
+
+    var r = o.Value.Respaldo;
+    var respaldo = new OpenAiCompatibleLlmClient(http.CreateClient("llm-respaldo"),
+        new LlmEndpoint("respaldo", r.BaseUrl, r.ApiKey, r.Model, r.ReasoningEffort, o.Value.MaxTokens),
+        sp.GetRequiredService<ILogger<OpenAiCompatibleLlmClient>>());
+    return new FallbackLlmClient(principal, respaldo, TimeSpan.FromSeconds(Math.Max(0, r.PausaPrincipalSegundos)),
+        sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<ILogger<FallbackLlmClient>>());
+});
 var devMode = string.Equals(builder.Configuration["WhatsApp:Mode"], "Log", StringComparison.OrdinalIgnoreCase);
 if (devMode)
 {

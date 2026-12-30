@@ -90,7 +90,8 @@ public class Cliente
 {
     public long Id { get; set; }
     public long TenantId { get; set; }
-    public string Telefono { get; set; } = "";
+    /// <summary>Null = cliente que agendó el dueño sin celular (no recibe recordatorios).</summary>
+    public string? Telefono { get; set; }
     public string? NombreCompleto { get; set; }
     public string? Notas { get; set; }
     public DateTime CreadoUTC { get; set; }

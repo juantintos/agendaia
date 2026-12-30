@@ -37,6 +37,11 @@ services:
       Llm__BaseUrl: ${LLM_BASE_URL:-https://api.groq.com/openai/v1}
       Llm__ReasoningEffort: ${LLM_REASONING_EFFORT:-}
       Llm__TimeoutSeconds: ${LLM_TIMEOUT_SECONDS:-60}
+      # Respaldo: se activa con solo poner LLM_RESPALDO_API_KEY (por defecto Cerebras, mismo modelo que Groq)
+      Llm__Respaldo__ApiKey: ${LLM_RESPALDO_API_KEY:-}
+      Llm__Respaldo__BaseUrl: ${LLM_RESPALDO_BASE_URL:-https://api.cerebras.ai/v1}
+      Llm__Respaldo__Model: ${LLM_RESPALDO_MODEL:-gpt-oss-120b}
+      Llm__Respaldo__ReasoningEffort: ${LLM_RESPALDO_REASONING_EFFORT:-}
       Logging__LogLevel__AgendaIA.Agent.OpenAiCompatibleLlmClient: ${LLM_LOG_LEVEL:-Information}   # Debug = loguea el request completo
 
 volumes:

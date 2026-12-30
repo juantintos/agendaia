@@ -39,7 +39,27 @@ public class LlmOptions
     public string ReasoningEffort { get; set; } = "";
     public int TimeoutSeconds { get; set; } = 60;
     public int MaxTokens { get; set; } = 1024;
+    /// <summary>Segundo proveedor (compatible con OpenAI) para cuando el principal falla o está en su límite de uso.</summary>
+    public LlmRespaldoOptions Respaldo { get; set; } = new();
 }
+
+/// <summary>
+/// Respaldo del LLM. Se activa con solo poner ApiKey. Por defecto Cerebras, que sirve el mismo modelo que Groq
+/// (gpt-oss-120b): el prompt y las herramientas se comportan igual al cambiar de uno a otro.
+/// </summary>
+public class LlmRespaldoOptions
+{
+    public string ApiKey { get; set; } = "";
+    public string BaseUrl { get; set; } = "https://api.cerebras.ai/v1";
+    public string Model { get; set; } = "gpt-oss-120b";
+    public string ReasoningEffort { get; set; } = "";
+    /// <summary>Tras un 429 del principal, cuántos segundos se va directo al respaldo sin volver a intentar el principal.</summary>
+    public int PausaPrincipalSegundos { get; set; } = 60;
+    public bool Activo => !string.IsNullOrWhiteSpace(ApiKey) && !string.IsNullOrWhiteSpace(Model) && !string.IsNullOrWhiteSpace(BaseUrl);
+}
+
+/// <summary>Un proveedor compatible con OpenAI ya resuelto (principal o respaldo).</summary>
+public record LlmEndpoint(string Nombre, string BaseUrl, string ApiKey, string Model, string? ReasoningEffort, int MaxTokens);
 
 public class AgentOptions
 {

@@ -45,6 +45,7 @@ docker compose logs -f api    # con WHATSAPP_MODE=Log las respuestas salen aquí
 - El script firma el payload con `WHATSAPP_APP_SECRET` igual que Meta y usa el `phone_number_id` del seed demo.
 - Por defecto usa Groq (`LLM_MODE=OpenAI`, `openai/gpt-oss-120b`): pon tu key en `LLM_API_KEY`. Para Claude: `LLM_MODE=Anthropic`, `LLM_MODEL=claude-sonnet-5-5` y `ANTHROPIC_API_KEY`.
 - Chat de prueba en tiempo real: http://localhost:8080/dev/chat (solo con `WHATSAPP_MODE=Log`). Muestra las tools que llamó el agente y lo que rechazó la guardia.
+- **LLM de respaldo (opcional):** pon `LLM_RESPALDO_API_KEY` en `.env` y, si el LLM principal falla (límite de uso 429, caída, timeout, llamada a una herramienta mal formada), la misma llamada se repite en el respaldo. Por defecto es Cerebras (`https://api.cerebras.ai/v1`, `gpt-oss-120b`, el mismo modelo que en Groq); sirve cualquier API compatible con OpenAI con tools cambiando `LLM_RESPALDO_BASE_URL` y `LLM_RESPALDO_MODEL`. Con respaldo, el principal no espera en un 429: pasa directo al respaldo y lo salta durante 60 s (`Llm:Respaldo:PausaPrincipalSegundos`). En los logs: `LLM principal falló (…); uso el respaldo`.
 - Para reinicializar la base (volver a correr los `.sql`): `docker compose down -v`.
 - Para hablar con WhatsApp real: `WHATSAPP_MODE=Cloud` y los valores de Meta en `.env`.
 
@@ -72,7 +73,23 @@ Cuando termines, escribe aquí SIGUE y su número para que el asistente lo vuelv
 | `SIGUE 3312345678` | Vuelve a atender a ese cliente desde su próximo mensaje. |
 | `CITAS` (o `AGENDA`) | Citas no canceladas de hoy y mañana, por hora: cliente, servicio y especialista. |
 | `RESUMEN` (o `REPORTE`) | El resumen diario a pedido (ver abajo). |
-| `ESTADO` (o cualquier otra cosa) | Estado del asistente, conversaciones en pausa y la lista de comandos. |
+| `ESTADO` | Estado del asistente, conversaciones en pausa y la lista de comandos. |
+| `AYUDA` | Ejemplos de lo que se puede pedir y la lista de comandos. |
+
+Un comando es el mensaje completo: la palabra sola o seguida de un número. "Agenda a Pedro mañana" **no** es el comando `AGENDA`.
+
+**Modo dueño (agenda por WhatsApp).** Lo que el dueño escribe y no es un comando lo contesta el asistente con otro prompt (`PromptBuilder.BuildOwnerAsync`) y otras herramientas (`ToolDefinitions.Dueno`). Así puede manejar la agenda cuando alguien llega al local o le llama:
+
+> ¿Qué tengo libre mañana en la tarde para corte? · Agéndale a Pedro a las 4 con Carlos, su cel 3312345678 · Acaba de llegar Juan, quiere corte ahorita, no trae cel · Mueve la de Juan a las 11:15 · Cancela la de Ana del viernes · Bloquea a Miguel hoy de 2 a 4
+
+- Herramientas: `consultar_disponibilidad` (sin el anticipo mínimo de los clientes: puede agendar para ahora mismo), `ver_agenda` (citas y bloqueos de todos, con búsqueda por nombre o celular), `crear_cita`, `mover_cita` (también a otro especialista), `cancelar_cita` (cualquier cita del negocio), `bloquear_horario` y `quitar_bloqueo` (tabla `BloqueosEspecialista`; un bloqueo no cancela las citas que ya caen ahí: las devuelve para que el dueño decida).
+- **Confirmación obligatoria en el código:** las herramientas que cambian la agenda solo se ejecutan si el último mensaje del dueño es un "sí" (sí, va, dale, ok, confirmo…) sin números ni correcciones ("sí, pero a las 5", "mejor no"). Si no, devuelven `falta_confirmacion` y el modelo tiene que resumir y preguntar.
+- **Comprobantes ✅:** cada cambio que de verdad se ejecutó lo escribe el código como una línea ✅ al inicio de la respuesta; el modelo no puede escribir ✅. Si no se ejecutó nada, la respuesta se corta en la pregunta de confirmación.
+- El celular del cliente es opcional (`Clientes.Telefono` acepta NULL): sin celular la cita bloquea el horario pero no hay recordatorio. Un celular de 10 dígitos se guarda como `521` + número (el formato en que WhatsApp identifica a los celulares de México) salvo que ya exista un cliente con esos 10 dígitos.
+- Mover o cancelar desde el modo dueño **no** le avisa al cliente: el asistente se lo recuerda al dueño.
+- La pausa general (`PAUSA`) calla al asistente con los clientes, no con el dueño. Las citas del dueño se guardan con `Origen = Manual`.
+
+Bases anteriores al 2026-12-08: corre `db/migraciones/2026-12-08_cliente_sin_telefono.sql`.
 
 **Reactivación automática.** Una conversación en pausa (transferida a una persona o pausada con `PAUSA <número>`) vuelve sola al asistente después de `Agent:ReactivarPausaHoras` (24 por defecto; 0 = nunca) sin mensajes ni pausa nueva, y se le avisa al dueño (`Workers/PauseExpiryWorker.cs`). La pausa general (`PAUSA` sin número) no expira. Bases anteriores al 2026-12-07: corre `db/migraciones/2026-12-07_pausado_desde.sql`.
 

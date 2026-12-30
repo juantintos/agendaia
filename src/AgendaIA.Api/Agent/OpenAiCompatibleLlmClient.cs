@@ -2,7 +2,6 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Microsoft.Extensions.Options;
 
 namespace AgendaIA.Agent;
 
@@ -11,11 +10,10 @@ namespace AgendaIA.Agent;
 /// El orquestador trabaja en formato Anthropic (bloques text / tool_use / tool_result); aquí se traduce
 /// de ida y de vuelta, así que el resto del código no cambia.
 /// </summary>
-public class OpenAiCompatibleLlmClient(HttpClient http, IOptions<LlmOptions> opt, ILogger<OpenAiCompatibleLlmClient> log) : ILlmClient
+public class OpenAiCompatibleLlmClient(HttpClient http, LlmEndpoint o, ILogger<OpenAiCompatibleLlmClient> log) : ILlmClient
 {
     public async Task<LlmResponse> CompleteAsync(string system, IReadOnlyList<LlmMessage> messages, object[] tools, CancellationToken ct)
     {
-        var o = opt.Value;
         var body = new JsonObject
         {
             ["model"] = o.Model,
@@ -36,12 +34,12 @@ public class OpenAiCompatibleLlmClient(HttpClient http, IOptions<LlmOptions> opt
         var t0 = DateTime.UtcNow;
         using var res = await http.SendAsync(req, ct);
         var text = await res.Content.ReadAsStringAsync(ct);
-        if (!res.IsSuccessStatusCode) throw new HttpRequestException($"LLM {(int)res.StatusCode}: {text}");
+        if (!res.IsSuccessStatusCode) throw new HttpRequestException($"LLM {o.Nombre} {(int)res.StatusCode}: {text}", null, res.StatusCode);
 
         var json = JsonNode.Parse(text)!;
         var msg = json["choices"]![0]!["message"]!;
         var u = json["usage"];
-        log.LogInformation("LLM {Model} respondió en {Ms} ms: prompt {In} (cacheados {Cached}), output {Out}", o.Model,
+        log.LogInformation("LLM {Nombre} {Model} respondió en {Ms} ms: prompt {In} (cacheados {Cached}), output {Out}", o.Nombre, o.Model,
             (int)(DateTime.UtcNow - t0).TotalMilliseconds, (int?)u?["prompt_tokens"],
             (int?)u?["prompt_tokens_details"]?["cached_tokens"] ?? 0, (int?)u?["completion_tokens"]);
         return FromOpenAi(msg);

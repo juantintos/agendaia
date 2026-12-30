@@ -98,4 +98,128 @@ public static class ToolDefinitions
             }
         }
     ];
+
+    /// <summary>
+    /// Herramientas del modo dueño (lo que escribe el dueño desde Tenants.TelefonoDueno y no es un comando).
+    /// Un cliente nunca las recibe: ToolExecutor las ejecuta solo con ToolContext.EsDueno.
+    /// Las que cambian la agenda exigen que el último mensaje del dueño sea una confirmación ("sí", "va", "confirmo").
+    /// </summary>
+    public static readonly object[] Dueno =
+    [
+        new
+        {
+            name = "consultar_disponibilidad",
+            description = "Horarios libres reales para un servicio entre dos fechas locales. Úsala antes de proponer o agendar un horario. Para el dueño incluye horarios desde ahora mismo (sin anticipo mínimo). Si pide un día concreto, consulta solo ese día (fecha_inicio = fecha_fin).",
+            input_schema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    fecha_inicio = Str("Primer día a consultar, YYYY-MM-DD (hora local del negocio)."),
+                    fecha_fin = Str("Último día a consultar, YYYY-MM-DD. Máximo 14 días de rango."),
+                    servicio_id = Int("Id interno del servicio."),
+                    especialista_id = OptInt("Opcional. Solo si el dueño pidió un especialista concreto."),
+                    hora_preferida = OptStr("Opcional. Hora local HH:mm que mencionó el dueño.")
+                },
+                required = new[] { "fecha_inicio", "fecha_fin", "servicio_id" }
+            }
+        },
+        new
+        {
+            name = "ver_agenda",
+            description = "Citas (no canceladas) y bloqueos del negocio entre dos fechas, de todos los especialistas. Sirve para responder qué hay agendado y para encontrar el cita_id o bloqueo_id antes de mover, cancelar o quitar algo. Con 'buscar' filtra por nombre o celular del cliente.",
+            input_schema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    fecha_inicio = Str("Primer día, YYYY-MM-DD (hora local)."),
+                    fecha_fin = Str("Último día, YYYY-MM-DD. Máximo 31 días de rango."),
+                    buscar = OptStr("Opcional. Parte del nombre o del celular del cliente.")
+                },
+                required = new[] { "fecha_inicio", "fecha_fin" }
+            }
+        },
+        new
+        {
+            name = "crear_cita",
+            description = "Agenda una cita a nombre de un cliente (por ejemplo, alguien que llegó al local). Solo después de que el dueño confirmó el resumen.",
+            input_schema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    cliente_nombre = Str("Nombre del cliente, como lo dijo el dueño."),
+                    cliente_celular = OptStr("Opcional. Celular del cliente, tal como lo dio el dueño. Sin celular la cita se guarda pero no le llega recordatorio."),
+                    servicio_id = Int("Id interno del servicio."),
+                    fecha_hora_inicio = Str("Hora local YYYY-MM-DDTHH:mm, tal cual 'inicio_local' de consultar_disponibilidad."),
+                    especialista_id = OptInt("Opcional. Id del especialista."),
+                    notas = OptStr("Opcional.")
+                },
+                required = new[] { "cliente_nombre", "servicio_id", "fecha_hora_inicio" }
+            }
+        },
+        new
+        {
+            name = "mover_cita",
+            description = "Mueve cualquier cita del negocio a otro horario libre y, si se pide, a otro especialista. Solo después de que el dueño confirmó.",
+            input_schema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    cita_id = Int("Id de la cita (de ver_agenda)."),
+                    nueva_fecha_hora_inicio = Str("Nueva hora local YYYY-MM-DDTHH:mm."),
+                    especialista_id = OptInt("Opcional. Nuevo especialista; vacío = el mismo.")
+                },
+                required = new[] { "cita_id", "nueva_fecha_hora_inicio" }
+            }
+        },
+        new
+        {
+            name = "cancelar_cita",
+            description = "Cancela cualquier cita del negocio y libera el horario. Solo después de que el dueño confirmó.",
+            input_schema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    cita_id = Int("Id de la cita (de ver_agenda)."),
+                    motivo = OptStr("Opcional.")
+                },
+                required = new[] { "cita_id" }
+            }
+        },
+        new
+        {
+            name = "bloquear_horario",
+            description = "Aparta un rato de un especialista para que nadie pueda agendar ahí (comida, salida, día libre). No cancela las citas que ya caen en ese rato: las devuelve en citas_en_ese_horario. Solo después de que el dueño confirmó.",
+            input_schema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    especialista_id = Int("Id del especialista."),
+                    inicio = Str("Inicio, hora local YYYY-MM-DDTHH:mm. Día completo: T00:00."),
+                    fin = Str("Fin, hora local YYYY-MM-DDTHH:mm. Día completo: T23:59."),
+                    motivo = OptStr("Opcional.")
+                },
+                required = new[] { "especialista_id", "inicio", "fin" }
+            }
+        },
+        new
+        {
+            name = "quitar_bloqueo",
+            description = "Quita un bloqueo para que esas horas vuelvan a estar disponibles. Solo después de que el dueño confirmó.",
+            input_schema = new
+            {
+                type = "object",
+                properties = new { bloqueo_id = Int("Id del bloqueo (de ver_agenda o bloquear_horario).") },
+                required = new[] { "bloqueo_id" }
+            }
+        }
+    ];
+
+    /// <summary>Las herramientas del dueño que cambian la agenda: requieren confirmación explícita.</summary>
+    public static readonly string[] MutacionesDueno = ["crear_cita", "mover_cita", "cancelar_cita", "bloquear_horario", "quitar_bloqueo"];
 }

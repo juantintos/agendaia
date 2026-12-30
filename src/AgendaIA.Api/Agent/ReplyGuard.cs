@@ -18,13 +18,15 @@ public record ToolCallRecord(string Name, string Output)
 /// </summary>
 public static partial class ReplyGuard
 {
-    private static readonly string[] ToolNames = JsonSerializer.SerializeToNode(ToolDefinitions.All)!.AsArray()
-        .Select(t => (string)t!["name"]!).ToArray();
+    private static readonly string[] ToolNames = JsonSerializer.SerializeToNode(ToolDefinitions.All.Concat(ToolDefinitions.Dueno).ToArray())!
+        .AsArray().Select(t => (string)t!["name"]!).Distinct().ToArray();
 
-    private static readonly string[] Mutaciones = ["crear_cita", "reagendar_cita", "cancelar_cita"];
+    private static readonly string[] Mutaciones = ["crear_cita", "reagendar_cita", "mover_cita", "cancelar_cita", "bloquear_horario", "quitar_bloqueo"];
+    private static readonly string[] Consultas = ["obtener_citas_cliente", "ver_agenda"];
 
-    // "tu cita está confirmada", "la cita quedó agendada", "ya he cancelado", "has agendado"...
-    [GeneratedRegex(@"\b(tu|la|su|una) cita (ya )?(est[aá]|qued[oó]|ha quedado|ha sido|fue)( ya)?\s+(confirmada|agendada|reservada|registrada|creada|reprogramada|reagendada|movida|cambiada|cancelada)|\b(he|hemos|ya|has|ha) (agendado|reservado|registrado|reprogramado|reagendado|movido|cancelado)\b",
+    // "tu cita está confirmada", "la cita quedó agendada", "ya he cancelado", "has agendado", "cancelé la cita",
+    // "*Cita creada*", "quité el bloqueo"... Solo pasa si en el turno se ejecutó con éxito una acción que cambia la agenda.
+    [GeneratedRegex(@"\b(tu|la|su|una) cita (ya )?(est[aá]|qued[oó]|ha quedado|ha sido|fue)( ya)?\s+(confirmada|agendada|reservada|registrada|creada|reprogramada|reagendada|movida|cambiada|cancelada)|\b(he|hemos|ya|has|ha) (agendado|reservado|registrado|reprogramado|reagendado|movido|cancelado|bloqueado|desbloqueado)\b|\b(qued[oó]|est[aá]|ha quedado)( ya)? (bloqueado|bloqueada|desbloqueado|desbloqueada|liberado|liberada)\b|\b(cancelé|agendé|reservé|reagendé|registré|moví|bloqueé|desbloqueé|quité)\b|\bcita (creada|agendada|movida|reagendada|cancelada)\b|\bbloqueo (creado|quitado|eliminado|listo)\b",
         RegexOptions.IgnoreCase)]
     private static partial Regex AfirmaAccion();
 
@@ -37,20 +39,27 @@ public static partial class ReplyGuard
     [GeneratedRegex(@"folio\W{0,6}#?([A-Za-z0-9-]*\d[A-Za-z0-9-]*)", RegexOptions.IgnoreCase)]
     private static partial Regex Folio();
 
-    [GeneratedRegex(@"\b(servicio_id|especialista_id|cita_id|tool_use|tool_call)\b|\{\s*""", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"\b(servicio_id|especialista_id|cita_id|bloqueo_id|tool_use|tool_call)\b|\b(bloqueo|cita) id\b|\{\s*""", RegexOptions.IgnoreCase)]
     private static partial Regex TextoInterno();
 
-    public static string? Check(string reply, IReadOnlyList<ToolCallRecord> turno, Func<IReadOnlySet<string>> foliosDelCliente)
+    [GeneratedRegex(@"\p{Zs}")]
+    internal static partial Regex Espacios();
+
+    /// <param name="esDueno">Modo dueño: no hay transferencia a una persona (el dueño ES la persona).</param>
+    public static string? Check(string reply, IReadOnlyList<ToolCallRecord> turno, Func<IReadOnlySet<string>> foliosDelCliente,
+        bool esDueno = false)
     {
+        // Los modelos usan espacios especiales (U+202F en "a. m.", "ID 1"): sin esto los patrones no los ven.
+        reply = Espacios().Replace(reply, " ");
         if (TextoInterno().IsMatch(reply) || ToolNames.Any(n => reply.Contains(n, StringComparison.OrdinalIgnoreCase)))
             return "incluye texto interno (nombres de herramientas, ids o JSON) que el cliente no debe ver. Si querías usar una herramienta, llámala; no la escribas como texto";
 
         var hizoMutacion = turno.Any(t => Mutaciones.Contains(t.Name) && t.Ok);
-        var consultoCitas = turno.Any(t => t.Name == "obtener_citas_cliente");
+        var consultoCitas = turno.Any(t => Consultas.Contains(t.Name));
         if (AfirmaAccion().IsMatch(reply) && !hizoMutacion && !consultoCitas)
             return "afirma que una cita se creó, movió o canceló, pero en este turno no se ejecutó ninguna de esas acciones con éxito";
 
-        if (AfirmaTransferencia().IsMatch(reply) && !turno.Any(t => t.Name == "transferir_a_humano"))
+        if (!esDueno && AfirmaTransferencia().IsMatch(reply) && !turno.Any(t => t.Name == "transferir_a_humano"))
             return "dice que transfiere la conversación a una persona, pero no llamaste a transferir_a_humano. Si de verdad corresponde transferir, llama a la herramienta; si no (por ejemplo, una pregunta fuera de tema), no lo menciones";
 
         var citados = Folio().Matches(reply).Select(m => m.Groups[1].Value.ToUpperInvariant()).Distinct().ToList();

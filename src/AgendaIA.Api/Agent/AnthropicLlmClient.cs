@@ -43,7 +43,7 @@ public class AnthropicLlmClient(HttpClient http, IOptions<LlmOptions> opt, ILogg
 
         using var res = await http.SendAsync(req, ct);
         var text = await res.Content.ReadAsStringAsync(ct);
-        if (!res.IsSuccessStatusCode) throw new HttpRequestException($"LLM {(int)res.StatusCode}: {text}");
+        if (!res.IsSuccessStatusCode) throw new HttpRequestException($"LLM Anthropic {(int)res.StatusCode}: {text}", null, res.StatusCode);
 
         var json = JsonNode.Parse(text)!;
         var u = json["usage"];

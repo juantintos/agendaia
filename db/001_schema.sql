@@ -108,7 +108,7 @@ CREATE TABLE EspecialistaServicios (
 CREATE TABLE Clientes (
   Id              BIGINT        NOT NULL AUTO_INCREMENT,
   TenantId        BIGINT        NOT NULL,
-  Telefono        VARCHAR(20)   NOT NULL,        -- formato E.164 sin '+', tal como lo envía WhatsApp
+  Telefono        VARCHAR(20)   NULL,            -- formato E.164 sin '+', tal como lo envía WhatsApp; NULL = agendado por el dueño sin celular
   NombreCompleto  VARCHAR(150)  NULL,
   Notas           TEXT          NULL,
   CreadoUTC       DATETIME(6)   NOT NULL DEFAULT (UTC_TIMESTAMP(6)),

@@ -23,13 +23,20 @@ public class AvailabilityService(AgendaDbContext db, TimeProvider clock)
                orderby e.Id
                select e).ToListAsync(ct);
 
+    /// <summary>
+    /// Anticipo mínimo para agendar. Al cliente se le pide MinAnticipoMinutos; el dueño puede agendar a quien
+    /// llegó al local para ahora mismo, así que para él basta con que no sea en el pasado.
+    /// </summary>
+    private DateTime MinStartUtc(Tenant t, bool porDueno) => porDueno ? NowUtc : NowUtc.AddMinutes(t.MinAnticipoMinutos);
+
     /// <summary>Slots libres entre dos fechas locales (inclusive).</summary>
     public async Task<List<Slot>> GetSlotsAsync(
-        Tenant tenant, Servicio servicio, DateOnly desde, DateOnly hasta, long? especialistaId, CancellationToken ct)
+        Tenant tenant, Servicio servicio, DateOnly desde, DateOnly hasta, long? especialistaId, CancellationToken ct,
+        bool porDueno = false)
     {
         var tz = TimeZones.Get(tenant.ZonaHoraria);
         var now = NowUtc;
-        var minStartUtc = now.AddMinutes(tenant.MinAnticipoMinutos);
+        var minStartUtc = MinStartUtc(tenant, porDueno);
         var maxDate = DateOnly.FromDateTime(TimeZones.ToLocal(now, tz)).AddDays(tenant.MaxDiasAgenda);
         if (hasta > maxDate) hasta = maxDate;
         if (hasta < desde) return [];
@@ -78,12 +85,13 @@ public class AvailabilityService(AgendaDbContext db, TimeProvider clock)
     /// especialista bloqueada (SELECT ... FOR UPDATE), para que sea seguro frente a concurrencia.
     /// </summary>
     public async Task<(bool Ok, string? Error)> ValidateSlotAsync(
-        Tenant tenant, Servicio servicio, long especialistaId, DateTime inicioUtc, long? excludeCitaId, CancellationToken ct)
+        Tenant tenant, Servicio servicio, long especialistaId, DateTime inicioUtc, long? excludeCitaId, CancellationToken ct,
+        bool porDueno = false)
     {
         var tz = TimeZones.Get(tenant.ZonaHoraria);
         var now = NowUtc;
 
-        if (inicioUtc < now.AddMinutes(tenant.MinAnticipoMinutos)) return (false, "fecha_pasada_o_muy_proxima");
+        if (inicioUtc < MinStartUtc(tenant, porDueno)) return (false, "fecha_pasada_o_muy_proxima");
 
         var localStart = TimeZones.ToLocal(inicioUtc, tz);
         if (DateOnly.FromDateTime(localStart) > DateOnly.FromDateTime(TimeZones.ToLocal(now, tz)).AddDays(tenant.MaxDiasAgenda))

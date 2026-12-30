@@ -45,7 +45,8 @@ public class ConversationProcessorWorker(
                 join c in db.Conversaciones on m.ConversacionId equals c.Id
                 where c.EstadoBot == EstadoBot.Activo && (c.ProcesandoDesdeUTC == null || c.ProcesandoDesdeUTC < staleLock)
                 join t in db.Tenants on c.TenantId equals t.Id
-                where t.BotPausadoDesdeUTC == null   // pausa general del dueño (comando PAUSA)
+                // Pausa general del dueño (comando PAUSA): calla a los clientes, no al propio dueño.
+                where t.BotPausadoDesdeUTC == null || c.ClienteTelefono == t.TelefonoDueno
                 group m by m.ConversacionId into g
                 where g.Max(x => x.CreadoUTC) <= threshold
                 select g.Key).Take(50).ToListAsync(ct);

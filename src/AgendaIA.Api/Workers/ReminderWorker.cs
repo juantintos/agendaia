@@ -40,7 +40,9 @@ public class ReminderWorker(
         var now = clock.GetUtcNow().UtcDateTime;
         var limit = now + window;
 
-        var baseQ = db.Citas.Where(c => c.Estado == EstadoCita.Confirmada && c.FechaHoraInicioUTC > now && c.FechaHoraInicioUTC <= limit);
+        // Sin teléfono (el dueño lo agendó sin celular) no hay a quién recordarle.
+        var baseQ = db.Citas.Where(c => c.Estado == EstadoCita.Confirmada && c.FechaHoraInicioUTC > now && c.FechaHoraInicioUTC <= limit
+                                        && c.Cliente.Telefono != null);
         var q = is24h ? baseQ.Where(c => !c.Recordatorio24hEnviado) : baseQ.Where(c => !c.Recordatorio2hEnviado);
 
         var due = await q.OrderBy(c => c.FechaHoraInicioUTC).Take(200)
@@ -66,10 +68,10 @@ public class ReminderWorker(
             {
                 var label = Fechas.Label(TimeZones.ToLocal(d.FechaHoraInicioUTC, TimeZones.Get(tenant.ZonaHoraria)));
                 var template = is24h ? wopt.Value.TemplateRecordatorio24h : wopt.Value.TemplateRecordatorio2h;
-                await wa.SendTemplateAsync(tenant, d.Telefono, template, [d.NombreCompleto ?? "cliente", d.Servicio, label, tenant.Nombre], ct);
+                await wa.SendTemplateAsync(tenant, d.Telefono!, template, [d.NombreCompleto ?? "cliente", d.Servicio, label, tenant.Nombre], ct);
 
                 // Se guarda en el historial para que el LLM entienda "1" / "Confirmar" / "Reagendar" cuando el cliente responda.
-                var conv = await ConversationStore.GetOrCreateAsync(db, tenant.Id, d.Telefono, now, ct);
+                var conv = await ConversationStore.GetOrCreateAsync(db, tenant.Id, d.Telefono!, now, ct);
                 db.Mensajes.Add(new Mensaje
                 {
                     TenantId = tenant.Id, ConversacionId = conv.Id, Direccion = DireccionMensaje.Saliente, Procesado = true, CreadoUTC = now,
